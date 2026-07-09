@@ -26,6 +26,24 @@ resource "aws_s3_object" "flag_txt" {
   ]
 }
 
+locals {
+  # Principal that runs Terraform against this scenario (e.g. the Terraform
+  # Cloud OIDC run role). The flag bucket policy below denies s3:GetObject to
+  # IAM users / assumed roles / any authenticated principal to force the
+  # intended referer-based read path. That same deny also blocks Terraform's
+  # own refresh (aws_s3_object.flag_txt -> HeadObject -> s3:GetObject), which
+  # errors every plan on a remote agent that authenticates as an assumed role.
+  #
+  # We derive the deploying principal from the caller identity (no hardcoded
+  # ARN, no extra variable) and exempt only it. For an assumed-role caller,
+  # aws:PrincipalArn is the *role* ARN, so we rebuild it from the STS ARN
+  # (arn:aws:sts::<acct>:assumed-role/<Role>/<session>). The scenario's attacker
+  # principals are different, so the challenge is unchanged.
+  _caller_is_assumed_role = length(regexall("assumed-role", data.aws_caller_identity.current.arn)) > 0
+  _manager_role_name      = local._caller_is_assumed_role ? split("/", data.aws_caller_identity.current.arn)[1] : ""
+  manager_principal_arn   = local._caller_is_assumed_role ? "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/${local._manager_role_name}" : data.aws_caller_identity.current.arn
+}
+
 resource "aws_s3_bucket_policy" "flag_bucket_policy" {
   bucket = aws_s3_bucket.flag_bucket.id
 
@@ -35,67 +53,90 @@ resource "aws_s3_bucket_policy" "flag_bucket_policy" {
     Version = "2012-10-17",
     Statement = [
       {
-        Sid: "AllowOnlyFromReferer",
-        Effect: "Allow",
-        Principal: "*",
-        Action: "s3:GetObject",
-        Resource: "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
-        Condition: {
-          StringLike: {
-            "aws:Referer": "http://${aws_s3_bucket.index_bucket.bucket}.s3-website-${var.region}.amazonaws.com/*"
+        Sid : "AllowOnlyFromReferer",
+        Effect : "Allow",
+        Principal : "*",
+        Action : "s3:GetObject",
+        Resource : "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
+        Condition : {
+          StringLike : {
+            "aws:Referer" : "http://${aws_s3_bucket.index_bucket.bucket}.s3-website-${var.region}.amazonaws.com/*"
           }
         }
       },
       {
-        Sid: "DenyWithoutReferer",
-        Effect: "Deny",
-        Principal: "*",
-        Action: "s3:GetObject",
-        Resource: "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
-        Condition: {
-          Null: {
-            "aws:Referer": "true"
-          }
-        }
-      },
-      {
-        Sid: "DenyFromIAMUsers",
-        Effect: "Deny",
-        Principal: "*",
-        Action: "s3:GetObject",
-        Resource: "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
-        Condition: {
-          StringLike: {
-            "aws:PrincipalArn": "arn:aws:iam::*:user/*"
-          }
-        }
-      },
-      {
-        Sid: "DenyFromAssumedRoles",
-        Effect: "Deny",
-        Principal: "*",
-        Action: "s3:GetObject",
-        Resource: "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
-        Condition: {
-          StringEquals: {
-            "aws:PrincipalType": "AssumedRole"
-          }
-        }
-      },
-      {
-        Sid: "DenyFromAuthenticatedUsers",
-        Effect: "Deny",
-        Principal: {
-          AWS: "*"
+        # Let the deploying principal (Terraform) read the object so plan/refresh
+        # succeeds. Scoped to exactly that role, not a broad grant.
+        Sid : "AllowDeployManagerRead",
+        Effect : "Allow",
+        Principal : {
+          AWS : local.manager_principal_arn
         },
-        Action: "s3:GetObject",
-        Resource: "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
-        Condition: {
-          Bool: {
-            "aws:PrincipalIsAWSService": "false"
+        Action : "s3:GetObject",
+        Resource : "${aws_s3_bucket.flag_bucket.arn}/flag.txt"
+      },
+      {
+        Sid : "DenyWithoutReferer",
+        Effect : "Deny",
+        Principal : "*",
+        Action : "s3:GetObject",
+        Resource : "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
+        Condition : {
+          Null : {
+            "aws:Referer" : "true"
           },
-          StringNotEquals: {
-            "aws:userid": "anonymous"
+          ArnNotLike : {
+            "aws:PrincipalArn" : local.manager_principal_arn
+          }
+        }
+      },
+      {
+        Sid : "DenyFromIAMUsers",
+        Effect : "Deny",
+        Principal : "*",
+        Action : "s3:GetObject",
+        Resource : "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
+        Condition : {
+          StringLike : {
+            "aws:PrincipalArn" : "arn:aws:iam::*:user/*"
+          },
+          ArnNotLike : {
+            "aws:PrincipalArn" : local.manager_principal_arn
+          }
+        }
+      },
+      {
+        Sid : "DenyFromAssumedRoles",
+        Effect : "Deny",
+        Principal : "*",
+        Action : "s3:GetObject",
+        Resource : "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
+        Condition : {
+          StringEquals : {
+            "aws:PrincipalType" : "AssumedRole"
+          },
+          ArnNotLike : {
+            "aws:PrincipalArn" : local.manager_principal_arn
+          }
+        }
+      },
+      {
+        Sid : "DenyFromAuthenticatedUsers",
+        Effect : "Deny",
+        Principal : {
+          AWS : "*"
+        },
+        Action : "s3:GetObject",
+        Resource : "${aws_s3_bucket.flag_bucket.arn}/flag.txt",
+        Condition : {
+          Bool : {
+            "aws:PrincipalIsAWSService" : "false"
+          },
+          StringNotEquals : {
+            "aws:userid" : "anonymous"
+          },
+          ArnNotLike : {
+            "aws:PrincipalArn" : local.manager_principal_arn
           }
         }
       }
@@ -115,7 +156,7 @@ resource "aws_s3_bucket_cors_configuration" "flag_cors" {
 }
 
 resource "aws_s3_bucket" "index_bucket" {
-  bucket = "cg-s3-version-index-${var.cgid}"
+  bucket              = "cg-s3-version-index-${var.cgid}"
   object_lock_enabled = true
   tags = {
     Purpose = "Public Index"
@@ -159,11 +200,11 @@ resource "aws_s3_bucket_policy" "index_bucket_policy" {
     Version = "2012-10-17",
     Statement = [
       {
-        Sid: "PublicReadForIndex",
-        Effect: "Allow",
-        Principal: "*",
-        Action: "s3:GetObject",
-        Resource: "${aws_s3_bucket.index_bucket.arn}/*"
+        Sid : "PublicReadForIndex",
+        Effect : "Allow",
+        Principal : "*",
+        Action : "s3:GetObject",
+        Resource : "${aws_s3_bucket.index_bucket.arn}/*"
       }
     ]
   })
@@ -201,7 +242,7 @@ resource "aws_s3_object" "index_normal" {
   content_type = "text/html"
   content      = "<h1>Welcome to our site</h1>"
 
-  object_lock_mode               = "GOVERNANCE"
+  object_lock_mode              = "GOVERNANCE"
   object_lock_retain_until_date = "2099-12-31T00:00:00Z"
 
   depends_on = [
